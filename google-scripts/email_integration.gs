@@ -332,36 +332,68 @@ const merchantEmailsMap = {
  * @param budgetType {string} Type of account to process
  * @return {boolean}
  */
-function processEmail(email, messageFieldArr, budgetType, processingType = emailType.CREDIT_CARD) {
-  if (messageFieldArr.length === 0) {
-    Logger.log('No transactions to process. Skipping.');
+function budgetDoneLabel(provider, type) {
+  return type === emailType.CREDIT_CARD ? provider.labels.transactionDone : provider.labels.ordersDone;
+}
+
+function budgetJournalKey(thread, type, provider) {
+  return 'budgetImporterJournal:' + type + ':' + provider.name + ':' + thread.getId();
+}
+
+// Hash the parsed row sequence to prevent resuming a partially imported thread
+// if new messages arrived or the parser/account mapping changed.
+function budgetRowFingerprint(rows) {
+  return Utilities.base64EncodeWebSafe(
+    Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, JSON.stringify(rows)));
+}
+
+function processEmail(email, messageFieldArr, budgetType, processingType = emailType.CREDIT_CARD,
+                      labelNames = email.getLabels().map(l => l.getName()), deadline = Infinity) {
+  if (!budgetType.enabled) return true;
+  const { name, functToRun } = budgetType;
+  const labelToAdd = budgetDoneLabel(budgetType, processingType);
+  const key = budgetJournalKey(email, processingType, budgetType);
+  if (labelNames.includes(labelToAdd.getName())) {
+    // A previous execution might have stopped just after adding the done label.
+    if (getPropertyValue(key) !== null) updatePropertyValue(key, null);
     return true;
   }
-  const { enabled, labels: { ordersDone, transactionDone }, functToRun, name } = budgetType;
-  if (!enabled) {
-    Logger.log(`${name} processing is disabled. Skipping.`);
-    return true;
-  }
-  let labelToAdd;
-  if (processingType === emailType.CREDIT_CARD) {
-    labelToAdd = transactionDone;
-  } else if (processingType === emailType.ORDER) {
-    labelToAdd = ordersDone;
+  if (!messageFieldArr.length || Date.now() >= deadline) return false;
+
+  const fingerprint = budgetRowFingerprint(messageFieldArr);
+  const saved = getPropertyValue(key);
+  const state = saved ? JSON.parse(saved) : { fingerprint, next: 0, inFlight: false };
+  if (state.fingerprint !== fingerprint || state.inFlight ||
+      !Number.isInteger(state.next) || state.next < 0 || state.next > messageFieldArr.length) {
+    Logger.log('RECONCILE before retry: ' + key + ' (changed rows or unconfirmed write).');
+    return false;
   }
 
-  if (email.getLabels().indexOf(labelToAdd) >= 0) {
-    Logger.log(`${name} has already been processed for this transaction. Skipping.`);
-    return true;
-  }
-  
-  const result = messageFieldArr
-    .map(functToRun)
-    .filter(res => res == false);
-  if (result.length === 0) {
-    email.addLabel(labelToAdd);
+  while (state.next < messageFieldArr.length) {
+    if (Date.now() >= deadline) return false;
+    // Record intent BEFORE submitting. If the call throws, returns failure,
+    // or the script dies after a server commits, do not blindly retry it.
+    state.inFlight = true;
+    updatePropertyValue(key, JSON.stringify(state));
+    try {
+      if (functToRun(messageFieldArr[state.next]) !== true) {
+        Logger.log('RECONCILE before retry: ' + key + ' row=' + state.next + ' (provider did not confirm success).');
+        return false;
+      }
+    } catch (err) {
+      Logger.log('RECONCILE before retry: ' + key + ' row=' + state.next + ' (provider request threw).');
+      return false;
+    }
+    state.next++;
+    state.inFlight = false;
+    updatePropertyValue(key, JSON.stringify(state));
   }
 
-  return result.length === 0;
+  // Label only after every row was confirmed; the journal survives a Gmail
+  // quota error here, so the next run can finish labeling without reposting.
+  email.addLabel(labelToAdd);
+  updatePropertyValue(key, null);
+  return true;
 }
 
 /**
@@ -381,9 +413,8 @@ function extractFieldsFromMessage(message, messageType) {
     return false;
   }
   
-  const fields = Object.keys(accounts)
-    .filter(account => accounts[account].match(message.getFrom(), message.getBody()))
-    .map(account => accounts[account].fields(message.getBody()))
-    .shift();
-  return fields;
+  const from = message.getFrom();
+  const body = message.getBody();
+  const account = Object.values(accounts).find(candidate => candidate.match(from, body));
+  return account ? account.fields(body) : undefined;
 }
